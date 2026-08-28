@@ -1,0 +1,38 @@
+# Environment for running DEALRec with Llama 3.1 8B (and MovieLens-1M).
+#
+#   conda create -n dealrec-llama31 python=3.10 -y && conda activate dealrec-llama31
+#   pip install -r requirements-llama31.txt
+#
+# DEALRec.yaml is the original environment (LLaMA-1 7B, transformers 4.32) and is
+# kept for reproducing the published Games/Book/MicroLens numbers. It cannot run
+# Llama 3.1: `rope_scaling: {"rope_type": "llama3"}` is only understood from
+# transformers 4.43 onwards.
+
+# --- core -------------------------------------------------------------------
+# torch 2.1+ is what transformers >= 4.43 expects; install the CUDA build that
+# matches your driver from https://pytorch.org if the default wheel does not.
+torch>=2.1
+# <5.0: transformers 5.x removed TrainingArguments.group_by_length, which
+# finetune.py passes. 4.46.3 is the version this code was verified against.
+transformers>=4.43,<5.0
+peft>=0.7,<0.15
+accelerate>=0.30
+datasets>=2.16
+tokenizers>=0.19
+safetensors>=0.4
+sentencepiece>=0.1.99
+
+# --- int8 / nf4 loading -----------------------------------------------------
+bitsandbytes>=0.43
+
+# --- data + evaluation ------------------------------------------------------
+numpy>=1.24
+pandas>=2.0
+scipy>=1.10
+fire>=0.5
+tqdm>=4.66
+
+# --- optional ---------------------------------------------------------------
+# flash-attn>=2.5     # then pass --attn_implementation flash_attention_2
+# wandb>=0.16         # pass --wandb_project to finetune.py
+ipdb>=0.13

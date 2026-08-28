@@ -98,10 +98,16 @@ class Trainer:
         self.model.to(self.device)
 
     def load(self, file_name):
+        # torch >= 2.6 defaults to weights_only=True, which can only read a state
+        # dict. Older checkpoints here were whole pickled SASRecModel objects, so
+        # fall back to a full unpickle for those -- this file is written by
+        # surrogate.py in the same run, so it is not untrusted input.
         try:
-            self.model.load_state_dict(torch.load(file_name))
-        except:
-            self.model = torch.load(file_name)
+            state = torch.load(file_name, map_location=self.device)
+            self.model.load_state_dict(state)
+        except Exception:
+            self.model = torch.load(file_name, map_location=self.device, weights_only=False)
+            self.model.to(self.device)
 
     def cross_entropy(self, seq_out, pos_ids, neg_ids):
         # [batch seq_len hidden_size]

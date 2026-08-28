@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+
+# raw + preprocessed MovieLens-1M (rebuild with data/prepare_ml1m.py)
+/data/ml-1m/
+/data/ml-1m.zip
+
+# run artefacts
+/code/prune/models/
+/code/prune/selected/*.pt
+/code/finetune/model/
+/code/finetune/results/
+/code/finetune/data/results/
+/code/finetune/data/*/train/
+/code/finetune/data/*/valid/
+wandb/

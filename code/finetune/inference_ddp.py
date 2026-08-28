@@ -1,7 +1,6 @@
 import sys
 
 import fire
-import gradio as gr
 import torch
 torch.set_num_threads(1)
 
@@ -12,8 +11,15 @@ import os
 os.environ['OPENBLAS_NUM_THREADS'] = '1'
 os.environ['OMP_NUM_THREADS'] = '1'
 from peft import PeftModel
-from transformers import GenerationConfig,  LlamaTokenizer
-from transformers import LlamaForCausalLM
+from transformers import GenerationConfig
+
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from llm_compat import (  # noqa: E402
+    align_special_tokens,
+    load_causal_lm,
+    load_tokenizer,
+    strip_response,
+)
 
 # data
 from torch.utils.data import Dataset
@@ -43,14 +49,17 @@ except:  # noqa: E722
 
 def main(
     load_8bit: bool = False,
-    base_model: str = "/your/path/to/llama/hf/model/",
+    base_model: str = "meta-llama/Llama-3.1-8B",
     lora_weights: str = "/your/path/to/lora/adapter/",
-    dataset: str = "games",
+    dataset: str = "ml-1m",
     result_json_data: str = "/path/for/saving/generation/results/",
     batch_size: int=2,
     beam_size: int=4,
+    max_new_tokens: int=72,
+    dtype: str="auto",
+    attn_implementation: str="sdpa",
 ):
-    assert (base_model), "Please specify a --base_model, e.g. --base_model='decapoda-research/llama-7b-hf'"
+    assert (base_model), "Please specify a --base_model, e.g. --base_model='meta-llama/Llama-3.1-8B'"
     
     test_data_path = f"data/{dataset}/test/test.json"
     print("test data path:", test_data_path)
@@ -63,37 +72,33 @@ def main(
     device_map = {"": local_rank}
     device = torch.device("cuda",local_rank)
 
-    tokenizer = LlamaTokenizer.from_pretrained(base_model)
+    # left padding so that every sequence in a batch ends at the same position and
+    # generation continues from the real last token
+    tokenizer = load_tokenizer(base_model, padding_side="left")
 
-    model = LlamaForCausalLM.from_pretrained(
+    model = load_causal_lm(
         base_model,
         load_in_8bit=load_8bit,
-        torch_dtype=torch.float16,
+        dtype=dtype,
         device_map=device_map,
+        attn_implementation=attn_implementation,
     )
     model = PeftModel.from_pretrained(
         model,
         lora_weights,
-        torch_dtype=torch.float16,
-        device_map=device_map
+        torch_dtype=model.dtype,
+        device_map=device_map,
     )
 
-
-    tokenizer.padding_side = "left"
-
-    # unwind broken decapoda-research config
-    model.config.pad_token_id = tokenizer.pad_token_id = 0  # unk
-    model.config.bos_token_id = 1
-    model.config.eos_token_id = 2
-
-    if not load_8bit:
-        model.half()  # seems to fix bugs for some users.
+    # take the special-token ids from the tokenizer rather than the LLaMA-1
+    # decapoda-research constants (0/1/2), which mean something else in Llama 3.x
+    align_special_tokens(model, tokenizer)
 
     model = DistributedDataParallel(model, device_ids=[local_rank])
 
     model.eval()
-    if torch.__version__ >= "2" and sys.platform != "win32":
-        model = torch.compile(model)
+    # torch.compile() is not applied: it re-traces on every new sequence length and
+    # interacts badly with beam search, so it slows this loop down rather than up
 
 
     class TestData(Dataset):
@@ -118,12 +123,9 @@ def main(
 
         def __init__(self, tokenizer):
             self.tokenizer = tokenizer
-            if self.tokenizer.pad_token_id is None:
-                self.tokenizer.pad_token_id = 0
-
-            if isinstance(self.tokenizer, LlamaTokenizer):
-                # Allow batched inference
-                self.tokenizer.padding_side = "left"
+            # padding token and side are already set by load_tokenizer()
+            assert self.tokenizer.pad_token_id is not None
+            assert self.tokenizer.padding_side == "left"
 
         def __call__(self, batch):
             # print(batch)
@@ -139,12 +141,16 @@ def main(
     def evaluate(
         inputs=None,
         num_beams=4,
-        max_new_tokens=128,
+        max_new_tokens=max_new_tokens,
         **kwargs,
     ):
         generation_config = GenerationConfig(
             num_beams=num_beams,
             num_return_sequences=1,
+            do_sample=False,
+            # without these the run stops on Llama-1's id 2 and pads with id 0
+            pad_token_id=tokenizer.pad_token_id,
+            eos_token_id=model.module.config.eos_token_id,
             **kwargs,
         )
         with torch.no_grad():
@@ -157,8 +163,11 @@ def main(
             )
         # ipdb.set_trace()
         s = generation_output.sequences
+        # only decode the continuation: with a 128k-vocab tokenizer, re-decoding the
+        # prompt and string-splitting it is both slower and easier to get wrong
+        s = s[:, inputs["input_ids"].shape[1]:]
         output = tokenizer.batch_decode(s, skip_special_tokens=True)
-        output = [_.split('Response:\n')[-1] for _ in output]
+        output = [strip_response(_) for _ in output]
         # real_outputs = [output[i * num_beams: (i + 1) * num_beams] for i in range(len(output) // num_beams)]
         real_outputs = output
         return real_outputs
@@ -193,12 +202,14 @@ def main(
                 output = evaluate(inputs_, num_beams=beam_size)
                 break
 
-            except torch.cuda.OutOfMemoryError as e:
-                print("Out of memory!")
-                beam_size = beam_size -1
-                print("Beam:", beam_size)
-            except Exception:
-                raise RuntimeError
+            except torch.cuda.OutOfMemoryError:
+                torch.cuda.empty_cache()
+                beam_size = beam_size - 1
+                print(f"Out of memory! retrying with beam size {beam_size}")
+                if beam_size < 1:
+                    raise RuntimeError(
+                        "out of memory even with a beam size of 1; lower --batch_size "
+                        "or load the backbone with --load_8bit=True")
 
         # device gather
         localrank_gather_list  = [None for _ in range(world_size)]
