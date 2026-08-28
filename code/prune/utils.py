@@ -1,4 +1,5 @@
 import argparse
+import glob
 import numpy as np
 import pandas as pd
 import math
@@ -44,13 +45,40 @@ def get_args():
     parser.add_argument("--adam_beta2", type=float, default=0.999, help="adam second beta value")
     
     # LLM args
-    parser.add_argument("--base_model", type=str, default="/storage_fast/rhshui/llm/llama_hf/7B/", help="your path to hf llama model weight")
-    parser.add_argument("--train_data_path", type=str, default="/storage/xylin/LLM4Rec/efficient_tuning/code/DEALRec/data/games/train_49156.json", help="your path of the training data")
-    parser.add_argument("--resume_from_checkpoint", type=str, default="/storage/xylin/recommendation/LLM/code/alpaca/alpaca-lora-7B/", help="path of the alpaca lora adapter")
+    parser.add_argument("--base_model", type=str, default="meta-llama/Llama-3.1-8B",
+                        help="HF hub id or local path of the backbone LLM, e.g. meta-llama/Llama-3.1-8B")
+    parser.add_argument("--train_data_path", type=str, default="",
+                        help="full-data prompt file used by the effort score, e.g. "
+                             "../finetune/data/ml-1m/train/train-6034.json. Defaults to the file "
+                             "generated for --data_name when left empty")
+    parser.add_argument("--resume_from_checkpoint", type=str, default="",
+                        help="optional LoRA adapter to warm-start from (the paper uses alpaca-lora-7B "
+                             "for LLaMA-1; leave empty for Llama 3.1)")
     parser.add_argument("--cutoff_len", default=512, type=int, help="cut off length for LLM input")
     parser.add_argument("--lora_r", default=8, type=int, help="lora r")
-    parser.add_argument("--lora_alpha", default=16, help="lora alpha")
-    parser.add_argument("--lora_dropout", default=0.05, help="lora dropout")
+    parser.add_argument("--lora_alpha", default=16, type=int, help="lora alpha")
+    parser.add_argument("--lora_dropout", default=0.05, type=float, help="lora dropout")
+    parser.add_argument("--lora_target_modules", type=str, default="q_proj,v_proj",
+                        help="comma-separated modules LoRA is attached to")
+    parser.add_argument("--load_in_8bit", action="store_true", default=True,
+                        help="load the backbone in int8 (bitsandbytes)")
+    parser.add_argument("--no_load_in_8bit", dest="load_in_8bit", action="store_false")
+    parser.add_argument("--load_in_4bit", action="store_true",
+                        help="load the backbone in nf4 instead; halves the memory of the 8B backbone")
+    parser.add_argument("--dtype", type=str, default="auto",
+                        help="compute dtype: auto (bfloat16 when supported), bfloat16 or float16. "
+                             "Llama 3.1 was trained in bfloat16 and is unstable in float16")
+    parser.add_argument("--attn_implementation", type=str, default="sdpa",
+                        help="eager, sdpa or flash_attention_2; replaces the fastchat LLaMA-2 "
+                             "flash-attention monkey patch")
+    parser.add_argument("--effort_batch_size", default=1, type=int,
+                        help="samples per forward pass when computing the effort score "
+                             "(gradients are still taken one sample at a time)")
+    parser.add_argument("--grad_layer", default=None, type=int,
+                        help="decoder layer whose LoRA B matrix the effort score is taken w.r.t.; "
+                             "defaults to the last layer (31 for both LLaMA-7B and Llama 3.1 8B)")
+    parser.add_argument("--grad_module", default="v_proj", type=str,
+                        help="attention projection whose LoRA B matrix the effort score uses")
 
     # DEALRec args
     parser.add_argument('--n_fewshot', default=1024, type=int)
@@ -60,7 +88,48 @@ def get_args():
     parser.add_argument("--iteration", default=1, type=int, help="number of iteration to get the averaged HVP estimation")
     parser.add_argument("--recursion_depth", type=int, default=5000, help="number of recursion depth to get the h_estimation")
     args = parser.parse_args()
+
+    if not args.train_data_path:
+        args.train_data_path = default_train_data_path(args.data_dir, args.data_name)
     return args
+
+
+def default_train_data_path(data_dir, data_name):
+    """Locate the full-data prompt file the effort score is computed over.
+
+    `gen_fewshot.py` names it after the number of users it was built from
+    (train-49156.json for Games), so the file is looked up rather than guessed.
+    """
+    train_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                             "..", "finetune", "data", data_name, "train")
+    sequential = os.path.join(data_dir, data_name, "sequential_train.txt")
+    if os.path.exists(sequential):
+        with open(sequential) as f:
+            n_users = sum(1 for _ in f)
+        candidate = os.path.join(train_dir, f"train-{n_users}.json")
+        if os.path.exists(candidate):
+            return candidate
+
+    # fall back to the largest budget on disk -- sort numerically, since
+    # "train-999.json" sorts after "train-49156.json" as a string
+    def budget(path):
+        try:
+            return int(os.path.basename(path)[len("train-"):-len(".json")])
+        except ValueError:
+            return -1
+
+    matches = sorted(glob.glob(os.path.join(train_dir, "train-*.json")), key=budget)
+    if matches:
+        print(f"** no train-<n_users>.json for {data_name}; falling back to {matches[-1]}. "
+              f"The effort score is meant to be computed over the FULL training set.")
+        return matches[-1]
+
+    raise FileNotFoundError(
+        f"No full-data prompt file found under {os.path.normpath(train_dir)}. Build it first:\n"
+        f"  cd ../finetune/data/ && python -u gen_fewshot.py --dataset={data_name} "
+        f"--n_sample=<number of users> --base_model=<path to the backbone>\n"
+        f"or pass --train_data_path explicitly."
+    )
 
 def set_seed(seed):
     random.seed(seed)

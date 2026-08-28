@@ -1,5 +1,5 @@
 import os
-os.environ['LD_LIBRARY_PATH'] = '/your/path/to/lib/'
+import sys
 
 import numpy as np 
 import fire
@@ -10,31 +10,54 @@ import random
 from tqdm import tqdm
 
 import copy
-import ipdb
 
-from transformers import LlamaTokenizer  # noqa: F402
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
+from llm_compat import load_tokenizer  # noqa: E402
+
+
+# One entry per dataset: the instruction the model is fine-tuned on, and the
+# sentence that introduces the interaction history.
+DATASET_PROMPTS = {
+    "games": (
+        "Given the game products that the user purchased before, please recommend a new game product that the user likes to the user.",
+        "The user has purchased the following game products before, with titles as: {history}",
+    ),
+    "book": (
+        "Given the books that the user purchased before, please recommend a new book that the user likes to the user.",
+        "The user has purchased the following books before, with titles as: {history}",
+    ),
+    "microlens-50k": (
+        "Given the micro-videos that the user watched before, please recommend a new micro-video that the user likes to the user.",
+        "The user has watched the following micro-videos before, with titles as: {history}",
+    ),
+    "ml-1m": (
+        "Given the movies that the user watched before, please recommend a new movie that the user likes to the user.",
+        "The user has watched the following movies before, with titles as: {history}",
+    ),
+}
 
 
 def gen_fewshot(
     # model/data params
-    base_model: str = "/your/path/to/llama/hf/model/",  # the only required argument
-    input_dir: str = "./data/",
-    output_dir: str = "train",
+    base_model: str = "meta-llama/Llama-3.1-8B",
+    input_dir: str = "../../../data/",
+    output_dir: str = "train",  # train | valid | test
     n_sample: int = 1024,
-    dataset: str = "games",
+    dataset: str = "ml-1m",
     cutoff_len: int = 512,
     seed: int = 2023,
-    # lora hyperparams
 ):  
+    if dataset not in DATASET_PROMPTS:
+        raise ValueError(f"unknown dataset '{dataset}'; add its prompts to DATASET_PROMPTS "
+                         f"(currently: {sorted(DATASET_PROMPTS)})")
+    split = output_dir
+    if split not in ("train", "valid", "test"):
+        raise ValueError(f"--output_dir must be one of train/valid/test, got '{split}'")
+
     input_dir = input_dir + dataset + "/"
     random.seed(seed)
-    # model.set_tau(tau)
-    tokenizer = LlamaTokenizer.from_pretrained(base_model)
-
-    tokenizer.pad_token_id = (
-        0  # unk. we want this to be different from the eos token
-    )
-    tokenizer.padding_side = "left"  # Allow batched inference
+    # only used to measure prompt length for truncation, so padding never applies
+    tokenizer = load_tokenizer(base_model, padding_side="right")
 
     def generate_and_truncate_prompt(instruction, i, o):
         full_prompt = generate_prompt(instruction, i, o)
@@ -49,8 +72,11 @@ def gen_fewshot(
         q_input2 = q_input.split(": ",1)[1]
         q_input2 = q_input2.split("\n\n",1)[0] + ";"
         q_response = "### Response:" + q.split('### Response:', 1)[1]
-        # ipdb.set_trace()
+        # drop the oldest interaction until the prompt fits within cutoff_len; stop at
+        # the last one so that a single over-long title cannot walk off the end
         while len(tokenizer(q_instruct+q_input1+q_input2+"\n\n"+q_response, padding=False)['input_ids']) > cutoff_len:
+            if '; ' not in q_input2:
+                break
             q_input2 = q_input2.split('; ',1)[1]
         return q_input1.split(":\n",1)[1]+q_input2
     
@@ -70,14 +96,11 @@ def gen_fewshot(
         with open(file,'r') as f:
             return f.readlines()
         
+    instruction, input_template = DATASET_PROMPTS[dataset]
+
     def get_input(history_list, view="title"):
-        if view=="title":
-            if dataset=="games":
-                return f"The user has purchased the following game products before, with titles as: {history_list}"
-            elif dataset=="book":
-                return f"The user has purchased the following books before, with titles as: {history_list}"
-            elif dataset=="microlens-50k":
-                return f"The user has watched the following micro-videos before, with titles as: {history_list}"
+        assert view == "title", f"unsupported view '{view}'"
+        return input_template.format(history=history_list)
 
     title_maps = read_npy(input_dir+'/title_maps.npy').item()
     sequential_train = read_txt(input_dir+'/sequential_train.txt')
@@ -85,33 +108,25 @@ def gen_fewshot(
     sequential_test = read_txt(input_dir+'/sequential_test.txt')
 
 
-    print("loading scores files...")
-    if "test" not in output_dir and n_sample!=len(sequential_train):
-        fewshot_idx = torch.load(f"../../prune/selected/{dataset}_{n_sample}.pt")
-        fewshot_train = []
-        fewshot_valid = []
-
-        for idx in fewshot_idx:
-            fewshot_train.append(sequential_train[idx])
-            fewshot_valid.append(sequential_valid[idx])
-    
-    if n_sample == len(sequential_train):
+    if split == "test":
+        # the test split always covers every user: it is what the metrics are computed over
+        fewshot_train = sequential_test
+    elif n_sample == len(sequential_train):
+        # full-data run, e.g. the prompt file the effort score is computed over
         fewshot_train = sequential_train
         fewshot_valid = sequential_valid
+    else:
+        selected = f"../../prune/selected/{dataset}_{n_sample}.pt"
+        print(f"loading the selected indices from {selected} ...")
+        if not os.path.exists(selected):
+            raise FileNotFoundError(
+                f"{selected} not found. Run the pruning stage first:\n"
+                f"  cd ../../prune/ && sh prune.sh {dataset} SASRec <lamda> <k> log 0")
+        fewshot_idx = torch.load(selected)
+        fewshot_train = [sequential_train[idx] for idx in fewshot_idx]
+        fewshot_valid = [sequential_valid[idx] for idx in fewshot_idx]
 
-    if "train" in output_dir:
-        last_index = -1
-    elif "valid" in output_dir:
-        last_index = -2
-    elif "test" in output_dir:
-        fewshot_train = sequential_test
-
-    if dataset == "games":
-        instruction = "Given the game products that the user purchased before, please recommend a new game product that the user likes to the user."
-    elif dataset == "book":
-        instruction = "Given the books that the user purchased before, please recommend a new book that the user likes to the user."
-    elif dataset == "microlens-50k":
-        instruction = "Given the micro-videos that the user watched before, please recommend a new micro-video that the user likes to the user."
+    last_index = -1 if split == "train" else -2
 
     datapoints = []
     test_cnt = 0
@@ -119,16 +134,16 @@ def gen_fewshot(
 
         sample = sample.strip().split()
         
-        if "train" in output_dir:
+        if split == "train":
             _, i_ids, target_iid = sample[0], sample[1:last_index], sample[last_index]
 
-        elif "valid" in output_dir:
+        elif split == "valid":
             i_ids = sample[1:]
             sample_valid = fewshot_valid[idx].strip().split()
             if len(sample_valid)==1:
                 continue
             target_iid = sample_valid[1]
-        elif "test" in output_dir:
+        elif split == "test":
             sample_train = sequential_train[idx].strip().split()
             sample_valid = sequential_valid[idx].strip().split()
             sample_test = sequential_test[idx].strip().split()
@@ -149,7 +164,7 @@ def gen_fewshot(
         input_prompt = get_input(input_prompt,"title")
 
         # transfer target into a list, original is a string, only one item
-        if "test" in output_dir:
+        if split == "test":
             target = []
             for tid in target_iid:
                 t_str = title_maps['seqid2title'][tid]
@@ -159,11 +174,13 @@ def gen_fewshot(
         else:
             target = title_maps['seqid2title'][target_iid]
 
-        q_input2 = generate_and_truncate_prompt(instruction, input_prompt, target[0])
+        # the response only matters for measuring the prompt length here
+        response = target[0] if isinstance(target, list) else target
+        q_input2 = generate_and_truncate_prompt(instruction, input_prompt, response)
 
         res["input"] = q_input2
 
-        if "test" in output_dir:
+        if split == "test":
             res["output"] = target
         else:
             res["output"] = f"{target}"
@@ -171,10 +188,15 @@ def gen_fewshot(
         datapoints.append(copy.deepcopy(res))
   
     print("** test user: ", test_cnt)
-    
-    path = "train" if "train" in output_dir else "valid"
-    with open(f"{dataset}/{path}/{output_dir}-{n_sample}.json", "w") as f:
+
+    os.makedirs(f"{dataset}/{split}", exist_ok=True)
+    # inference_ddp.py reads data/<dataset>/test/test.json, so the test split keeps a
+    # fixed name while the train/valid splits are tagged with the few-shot budget
+    filename = "test.json" if split == "test" else f"{split}-{n_sample}.json"
+    out_path = f"{dataset}/{split}/{filename}"
+    with open(out_path, "w") as f:
         json.dump(datapoints, f, indent=4)
+    print(f"** wrote {len(datapoints)} {split} prompts to {out_path}")
 
 def generate_prompt(instruction, input, output):
     # sorry about the formatting disaster gotta move fast

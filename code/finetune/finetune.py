@@ -2,17 +2,8 @@ import os
 import sys
 from typing import List
 
-import numpy as np 
 import fire
 import torch
-
-if torch.cuda.is_available():
-    gpu_name = torch.cuda.get_device_name(0)
-    print(gpu_name)
-
-if gpu_name=="NVIDIA RTX A5000": # enable flash attention, we use this for both few-shot fine-tuning and full data fine-tuning for fair comparison
-    from fastchat.train.llama2_flash_attn_monkey_patch import (replace_llama_attn_with_flash_attn,)
-    replace_llama_attn_with_flash_attn()
 
 import transformers
 from datasets import load_dataset, concatenate_datasets
@@ -21,11 +12,17 @@ from transformers import EarlyStoppingCallback
 from peft import (  # noqa: E402
     LoraConfig,
     get_peft_model,
-    get_peft_model_state_dict,
-    prepare_model_for_int8_training,
     set_peft_model_state_dict,
 )
-from transformers import LlamaForCausalLM, LlamaTokenizer  # noqa: F402
+
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from llm_compat import (  # noqa: E402
+    align_special_tokens,
+    eval_strategy_kwargs,
+    load_causal_lm,
+    load_tokenizer,
+    prepare_for_kbit_training,
+)
 
 def train(
     # model/data params
@@ -52,6 +49,14 @@ def train(
     # llm hyperparams
     train_on_inputs: bool = True,  # if False, masks out inputs in loss
     group_by_length: bool = False,  # faster, but produces an odd training loss curve
+    # backbone loading (Llama 3.1 8B and friends)
+    load_in_8bit: bool = True,
+    load_in_4bit: bool = False,
+    dtype: str = "auto",  # auto -> bfloat16 when the GPU supports it
+    attn_implementation: str = "sdpa",  # eager | sdpa | flash_attention_2
+    gradient_checkpointing: bool = False,
+    early_stopping_patience: int = 5,
+    eval_steps: int = 100,
     # wandb params
     wandb_project: str = "",
     wandb_run_name: str = "",
@@ -84,11 +89,18 @@ def train(
         f"wandb_watch: {wandb_watch}\n"
         f"wandb_log_model: {wandb_log_model}\n"
         f"resume_from_checkpoint: {resume_from_checkpoint}\n"
+        f"load_in_8bit: {load_in_8bit}\n"
+        f"load_in_4bit: {load_in_4bit}\n"
+        f"dtype: {dtype}\n"
+        f"attn_implementation: {attn_implementation}\n"
     )
     assert (
         base_model
-    ), "Please specify a --base_model, e.g. --base_model='decapoda-research/llama-7b-hf'"
+    ), "Please specify a --base_model, e.g. --base_model='meta-llama/Llama-3.1-8B'"
     gradient_accumulation_steps = batch_size // micro_batch_size
+    # mixed precision only applies on GPU; leaving fp16=True on CPU is a hard error
+    on_gpu = torch.cuda.is_available()
+    use_bf16 = on_gpu and torch.cuda.is_bf16_supported() and dtype != "float16"
     # print(f"gradient_accumulation_steps: {gradient_accumulation_steps}")
 
     device_map = "auto"
@@ -111,19 +123,19 @@ def train(
         os.environ["WANDB_LOG_MODEL"] = wandb_log_model
     # os.environ["WANDB_DISABLED"] = "true"
 
-    model = LlamaForCausalLM.from_pretrained(
+    model = load_causal_lm(
         base_model,
-        load_in_8bit=True,
-        torch_dtype=torch.float16,
+        load_in_8bit=load_in_8bit,
+        load_in_4bit=load_in_4bit,
+        dtype=dtype,
         device_map=device_map,
+        attn_implementation=attn_implementation,
     )
-    # model.set_tau(tau)
-    tokenizer = LlamaTokenizer.from_pretrained(base_model)
-
-    tokenizer.pad_token_id = (
-        0  # unk. we want this to be different from the eos token
-    )
-    tokenizer.padding_side = "left"  # Allow batched inference
+    # right padding for training: a decoder-only model reads its RoPE positions off
+    # the position in the tensor, so left padding (the alpaca-lora default, meant for
+    # batched *inference*) shifts every token of a padded sample
+    tokenizer = load_tokenizer(base_model, padding_side="right")
+    align_special_tokens(model, tokenizer)
 
     def tokenize(prompt, add_eos_token=True):
         # there's probably a way to do this with the tokenizer settings
@@ -162,7 +174,8 @@ def train(
             ]  # could be sped up, probably
         return tokenized_full_prompt
 
-    model = prepare_model_for_int8_training(model)
+    if load_in_8bit or load_in_4bit:
+        model = prepare_for_kbit_training(model, use_gradient_checkpointing=gradient_checkpointing)
 
     config = LoraConfig(
         r=lora_r,
@@ -177,7 +190,13 @@ def train(
 
     train_data_list = []
     val_data_list = []
-        
+
+    # fire hands a single --train_data_path through as a str; iterating that would
+    # walk it character by character
+    if isinstance(train_data_path, str):
+        train_data_path = [train_data_path]
+    if isinstance(val_data_path, str):
+        val_data_path = [val_data_path]
 
     for path in train_data_path:
         if path.endswith(".json"):
@@ -202,24 +221,30 @@ def train(
     
 
     if resume_from_checkpoint:
-        # Check the available weights and load them
-        checkpoint_name = os.path.join(
-            resume_from_checkpoint, "pytorch_model.bin"
-        )  # Full checkpoint
-        if not os.path.exists(checkpoint_name):
-            checkpoint_name = os.path.join(
-                resume_from_checkpoint, "adapter_model.bin"
-            )  # only LoRA model - LoRA config above has to fit
-            resume_from_checkpoint = (
-                False  # So the trainer won't try loading its state
-            )
-        # The two files above have a different name depending on how they were saved, but are actually the same.
-        if os.path.exists(checkpoint_name):
-            print(f"Restarting from {checkpoint_name}")
-            adapters_weights = torch.load(checkpoint_name)
-            model = set_peft_model_state_dict(model, adapters_weights)
+        # Warm-start from an existing LoRA adapter. The paper starts from
+        # alpaca-lora-7B; there is no public equivalent for Llama 3.1 8B, so leave
+        # this empty to fine-tune a freshly initialised adapter instead.
+        candidates = [
+            os.path.join(resume_from_checkpoint, "adapter_model.safetensors"),
+            os.path.join(resume_from_checkpoint, "adapter_model.bin"),
+            os.path.join(resume_from_checkpoint, "pytorch_model.bin"),
+        ]
+        checkpoint_name = next((c for c in candidates if os.path.exists(c)), None)
+        adapter_dir = resume_from_checkpoint
+        # only the adapter is loaded here, so the trainer must not also try to
+        # restore an optimizer/scheduler state from this path
+        resume_from_checkpoint = False
+        if checkpoint_name is None:
+            print(f"No adapter found under {adapter_dir}, starting from a fresh LoRA")
         else:
-            print(f"Checkpoint {checkpoint_name} not found")
+            print(f"Restarting from {checkpoint_name}")
+            if checkpoint_name.endswith(".safetensors"):
+                from safetensors.torch import load_file
+
+                adapters_weights = load_file(checkpoint_name)
+            else:
+                adapters_weights = torch.load(checkpoint_name, map_location="cpu")
+            set_peft_model_state_dict(model, adapters_weights)
 
     model.print_trainable_parameters()  # Be more transparent about the % of trainable params.
 
@@ -238,36 +263,39 @@ def train(
             warmup_steps=20,
             num_train_epochs=num_epochs,
             learning_rate=learning_rate,
-            fp16=True,
+            # Llama 3.1 was trained in bfloat16 and overflows in float16
+            bf16=use_bf16,
+            fp16=on_gpu and not use_bf16,
             logging_steps=8,
             optim="adamw_torch",
-            evaluation_strategy="steps",
-            eval_steps=100,
+            eval_steps=eval_steps,
+            save_steps=eval_steps,  # must match eval_steps for load_best_model_at_end
             save_strategy="steps",
             output_dir=output_dir,
             save_total_limit=1,
             load_best_model_at_end=True,
+            gradient_checkpointing=gradient_checkpointing,
             ddp_find_unused_parameters=False if ddp else None,
             group_by_length=group_by_length,
-            report_to="wandb" if use_wandb else None,
+            report_to="wandb" if use_wandb else "none",
             run_name=wandb_run_name if use_wandb else None,
+            seed=seed,
+            **eval_strategy_kwargs("steps"),
         ),
         data_collator=transformers.DataCollatorForSeq2Seq(
             tokenizer, pad_to_multiple_of=8, return_tensors="pt", padding=True
         ),
-        callbacks = [EarlyStoppingCallback(early_stopping_patience=5)]
+        callbacks = [EarlyStoppingCallback(early_stopping_patience=early_stopping_patience)]
     )
     model.config.use_cache = False
 
-    old_state_dict = model.state_dict
-    model.state_dict = (
-        lambda self, *_, **__: get_peft_model_state_dict(
-            self, old_state_dict()
-        )
-    ).__get__(model, type(model))
+    # NOTE: alpaca-lora patched model.state_dict here to funnel it through
+    # get_peft_model_state_dict(). That was needed for peft 0.3.0.dev0; on peft >= 0.4
+    # PeftModel.save_pretrained() already extracts the adapter, and the patch makes it
+    # filter everything out -- the run then finishes with a 0-tensor adapter file.
 
-    if torch.__version__ >= "2" and sys.platform != "win32":
-        model = torch.compile(model)
+    # NOTE: torch.compile() is deliberately not applied here either -- it rewrites the
+    # module tree, which breaks PEFT's adapter saving the same way.
 
     trainer.train(resume_from_checkpoint=resume_from_checkpoint)
 

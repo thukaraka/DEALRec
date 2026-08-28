@@ -30,9 +30,11 @@ def print_results(loss, valid_result, test_result):
 
 def train(args):
 
-    set_seed(args.seed)
-
+    # must precede set_seed: torch.cuda.manual_seed() initialises the CUDA
+    # context, after which CUDA_VISIBLE_DEVICES no longer has any effect
     os.environ["CUDA_VISIBLE_DEVICES"] = args.gpu_id
+
+    set_seed(args.seed)
     args.cuda_condition = torch.cuda.is_available() and not args.no_cuda
 
     # load data
@@ -106,7 +108,9 @@ def train(args):
                 print('---'*18)
                 if not os.path.exists(args.output_dir):
                     os.mkdir(args.output_dir)
-                torch.save(model,args.checkpoint_path)
+                # save the state dict rather than the pickled module: it reloads
+                # under torch's weights_only=True default and survives refactors
+                torch.save(model.state_dict(), args.checkpoint_path)
 
         print('==='*18)
         print("End. Best Epoch {:03d} ".format(best_epoch))

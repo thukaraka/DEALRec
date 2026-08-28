@@ -1,3 +1,5 @@
+Default settings from the paper (LLaMA-1 7B backbone):
+
 Games:
 sh prune.sh games SASRec 0.3 50 log 0
 
@@ -6,3 +8,17 @@ sh prune.sh book SASRec 1.0 50 log 0
 
 MicroLens-50K:
 sh prune.sh microlens-50k SASRec 1.0 50 log 0
+
+
+MovieLens-1M (added here; NOT a tuned value from the paper):
+
+sh prune.sh ml-1m SASRec 1.0 50 log 0 meta-llama/Llama-3.1-8B 1024
+
+  lamda = 1.0 follows Book and MicroLens-50K, the two dense datasets -- after
+  the default 5-core / rating>=4 filtering ML-1M has a much longer average user
+  history than Games, so the effort score is worth weighting as heavily as the
+  influence score. Treat 1.0 as a starting point and sweep lamda in
+  {0.3, 0.5, 1.0} against validation Recall@10 before reporting anything.
+
+  Other knobs are unchanged from the paper: group number k = 50, hard-prune
+  ratio 0.1, few-shot budget 1024.

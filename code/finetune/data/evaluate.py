@@ -1,17 +1,23 @@
-from transformers import GenerationConfig, LlamaForCausalLM, LlamaTokenizer
-import transformers
-import numpy as np
-import torch
-import os
+import argparse
 import math
 import json
-import ipdb
-# os.environ["CUDA_VISIBLE_DEVICES"] = "3"
-import argparse
+import os
+import sys
+
+import numpy as np
+import torch
+
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
+from llm_compat import align_special_tokens, load_causal_lm, load_tokenizer  # noqa: E402
+
 parse = argparse.ArgumentParser()
 parse.add_argument("--n_fewshot", type=str, default="1024")
 parse.add_argument("--filename", type=str, default="", help="the filename of the generation results under the ../../results folder")
-parse.add_argument("--dataset", type=str, default="games")
+parse.add_argument("--dataset", type=str, default="ml-1m")
+parse.add_argument("--base_model", type=str, default="meta-llama/Llama-3.1-8B",
+                   help="the backbone used to embed item titles and generated text for grounding")
+parse.add_argument("--batch_size", type=int, default=4)
+parse.add_argument("--dtype", type=str, default="auto")
 
 args = parse.parse_args()
 
@@ -26,21 +32,15 @@ try:
 except:  # noqa: E722
     pass
 
-base_model = "/your/path/to/llama/hf/model/"
-tokenizer = LlamaTokenizer.from_pretrained(base_model)
-model = LlamaForCausalLM.from_pretrained(
-    base_model,
-    torch_dtype=torch.float16,
-    device_map="auto",
-)
+# Grounding (BIGRec): both the item titles and the generated text are embedded with
+# the *base* model, and each generation is matched to its nearest item title.
+base_model = args.base_model
+# left padding keeps the last non-pad token at position -1, which is the hidden
+# state used as the sequence embedding below
+tokenizer = load_tokenizer(base_model, padding_side="left")
+model = load_causal_lm(base_model, dtype=args.dtype, device_map="auto")
+align_special_tokens(model, tokenizer)
 
-model.half()  # seems to fix bugs for some users.
-
-model.config.pad_token_id = tokenizer.pad_token_id = 0  # unk
-model.config.bos_token_id = 1
-model.config.eos_token_id = 2
-
-# games
 movies = np.load(f'../../../data/{args.dataset}/title_maps.npy', allow_pickle=True).item()
 movie_names = list(movies['seqid2title'].values())
 movie_ids = [_ for _ in range(len(movie_names))]
@@ -61,26 +61,25 @@ from tqdm import tqdm
 model.eval()
 
 with torch.no_grad():
-    for i, name in tqdm(enumerate(batch(movie_names, 4))):
+    for i, name in tqdm(enumerate(batch(movie_names, args.batch_size))):
             input = tokenizer(name, return_tensors="pt", padding=True).to(device)
             input_ids = input.input_ids
             attention_mask = input.attention_mask
             outputs = model(input_ids, attention_mask=attention_mask, output_hidden_states=True)
             hidden_states = outputs.hidden_states
             item_embeddings.append(hidden_states[-1][:, -1, :].detach().cpu())
-item_embeddings = torch.cat(item_embeddings, dim=0).cuda()
+item_embeddings = torch.cat(item_embeddings, dim=0).to(device).float()
 
 
-path = [f'../../results/{args.filename}.json']
+# inference_ddp.py writes into code/finetune/results/, and this script runs from
+# code/finetune/data/ -- so one level up, not two
+path = [f'../results/{args.filename}.json']
 
 for p in path:
     result_dict[p] = {
         "NDCG": [],
         "HR": [],
     }
-    model.config.pad_token_id = tokenizer.pad_token_id = 0  # unk
-    model.config.bos_token_id = 1
-    model.config.eos_token_id = 2
     model.eval()
     f = open(p, 'r')
     import json
@@ -97,7 +96,7 @@ for p in path:
     from tqdm import tqdm
 
     with torch.no_grad():
-        for i, batch_input in tqdm(enumerate(batch(text, 2))):
+        for i, batch_input in tqdm(enumerate(batch(text, args.batch_size))):
             input = tokenizer(batch_input, return_tensors="pt", padding=True).to(device)
             input_ids = input.input_ids
             attention_mask = input.attention_mask
@@ -105,7 +104,7 @@ for p in path:
             hidden_states = outputs.hidden_states
             predict_embeddings.append(hidden_states[-1][:, -1, :].detach().cpu())
             
-        predict_embeddings = torch.cat(predict_embeddings, dim=0).cuda()
+        predict_embeddings = torch.cat(predict_embeddings, dim=0).to(device).float()
 
     dist = torch.cdist(predict_embeddings, item_embeddings, p=2)
         
@@ -157,5 +156,8 @@ for p in path:
     result_dict[p]["NDCG"] = NDCG
     result_dict[p]["RECALL"] = RECALL
 
-f = open(f'./results/{args.filename}.json', 'w')    
-json.dump(result_dict, f, indent=4)
+out_path = f'./results/{args.filename}.json'
+os.makedirs(os.path.dirname(out_path), exist_ok=True)
+with open(out_path, 'w') as f:
+    json.dump(result_dict, f, indent=4)
+print(f"** wrote {out_path}")

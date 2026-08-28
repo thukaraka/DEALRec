@@ -3,6 +3,7 @@ from utils import get_args
 from influence_score import get_influence_score
 from effort_score import get_effort_score
 
+import os
 import torch
 import math
 import random
@@ -70,4 +71,9 @@ if __name__ == '__main__':
         
     print(f"** finish selecting {len(coreset)} samples.")
 
-    torch.save(coreset, f"selected/{args.data}_{args.n_fewshot}.pt") # Alternatively, you may wish to save the lambda, group number, and hard prune ratio for hyper-parameter tuning.
+    # Alternatively, you may wish to save the lambda, group number, and hard prune
+    # ratio in the filename for hyper-parameter tuning.
+    os.makedirs("selected", exist_ok=True)
+    selected_path = f"selected/{args.data_name}_{args.n_fewshot}.pt"
+    torch.save(coreset, selected_path)
+    print(f"** saved the selected indices to {selected_path}")
